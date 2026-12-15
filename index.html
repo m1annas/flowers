@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Number Garden</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
+  .hint {
+    position: fixed; inset: auto 0 28px 0; text-align: center;
+    font: 15px/1.4 Georgia, "Times New Roman", serif; letter-spacing: .04em;
+    color: #8a8f98; pointer-events: none; transition: opacity 1.2s;
+  }
+  .hint.gone { opacity: 0; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div class="hint" id="hint">Move your pointer. Flowers drawn in numbers will grow behind it.</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  const hint = document.getElementById('hint');
+  const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let W, H, dpr, flowers = [], last = null, lastType = '';
+
+  function resize() {
+    dpr = window.devicePixelRatio || 1;
+    W = innerWidth; H = innerHeight;
+    canvas.width = W * dpr; canvas.height = H * dpr;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  addEventListener('resize', resize);
+  resize();
+
+  // ================= shape helpers =================
+  // Units: a flower is roughly 130 tall. Origin = base of stem; up is negative y.
+  const rad = d => d * Math.PI / 180;
+  const bez = (a, b, c, d, n = 28) => {
+    const p = [];
+    for (let i = 0; i <= n; i++) {
+      const t = i / n, u = 1 - t;
+      p.push([
+        u*u*u*a[0] + 3*u*u*t*b[0] + 3*u*t*t*c[0] + t*t*t*d[0],
+        u*u*u*a[1] + 3*u*u*t*b[1] + 3*u*t*t*c[1] + t*t*t*d[1]
+      ]);
+    }
+    return p;
+  };
+  const mirror = (p, dy = 0) => p.map(([x, y]) => [-x, y + dy]);
+
+  // Drop a digit every `step` units along a polyline
+  function sample(path, step) {
+    const out = [path[0]];
+    let acc = 0;
+    for (let i = 1; i < path.length; i++) {
+      let [x0, y0] = path[i - 1];
+      const [x1, y1] = path[i];
+      let seg = Math.hypot(x1 - x0, y1 - y0);
+      while (acc + seg >= step) {
+        const k = (step - acc) / seg;
+        x0 += (x1 - x0) * k; y0 += (y1 - y0) * k;
+        out.push([x0, y0]);
+        seg = Math.hypot(x1 - x0, y1 - y0);
+        acc = 0;
+      }
+      acc += seg;
+    }
+    return out;
+  }
+
+  // Petal outlines in local coords (u = along petal, v = across)
+  const pointed = (L, w) => [...bez([0,0],[L*.35,w],[L*.8,w*.6],[L,0],14), ...bez([L,0],[L*.8,-w*.6],[L*.35,-w],[0,0],14)];
+  const rounded = (L, w) => [...bez([0,0],[L*.15,w*1.5],[L*1.2,w*1.1],[L*.92,0],16), ...bez([L*.92,0],[L*1.2,-w*1.1],[L*.15,-w*1.5],[0,0],16)];
+  const place = (path, cx, cy, a, r0 = 0) => {
+    const c = Math.cos(a), s = Math.sin(a);
+    return path.map(([u, v]) => [cx + (u + r0) * c - v * s, cy + (u + r0) * s + v * c]);
+  };
+  const ring = (n, cx, cy, r0, shape, startDeg = -90) =>
+    Array.from({ length: n }, (_, i) => place(shape, cx, cy, rad(startDeg + 360 * i / n), r0));
+  // Sunflower-style packed disc of points (raw points, centre outward)
+  const disc = (cx, cy, c, n) => Array.from({ length: n }, (_, i) => {
+    const r = c * Math.sqrt(i + .5), th = i * 2.39996;
+    return [cx + r * Math.cos(th), cy + r * Math.sin(th)];
+  });
+
+  const roseLeaf = [...bez([0,-28],[-14,-46],[-30,-44],[-34,-38]), ...bez([-34,-38],[-22,-30],[-10,-26],[0,-28])];
+  // Leaf growing from (x0,y0); dir -1 = left, +1 = right
+  const leafAt = (x0, y0, dir, sc) => roseLeaf.map(([x, y]) => [x0 - dir * x * sc, y0 + (y + 28) * sc]);
+
+  // ================= the flowers =================
+  // each entry: [path, kind, isRawPoints?]   kinds: stem, leaf, petal, accent, core
+  const tulipLeaf = [...bez([0,-6],[-30,-10],[-38,-40],[-30,-64]), ...bez([-30,-64],[-20,-38],[-10,-22],[0,-6])];
+  const tulip = [
+    [bez([0,0],[5,-25],[-5,-50],[0,-72]), 'stem'],
+    [tulipLeaf, 'leaf'], [mirror(tulipLeaf), 'leaf'],
+    [bez([-22,-122],[-32,-96],[-18,-76],[0,-72]), 'petal'],
+    [bez([22,-122],[32,-96],[18,-76],[0,-72]), 'petal'],
+    [[[-22,-122],[-10,-102],[0,-128],[10,-102],[22,-122]], 'petal'],
+    [[[-10,-102],[-7,-80]], 'accent'], [[[10,-102],[7,-80]], 'accent']
+  ];
+
+  const spiral = Array.from({ length: 121 }, (_, i) => {
+    const th = (i / 120) * Math.PI * 4.4, r = 1.35 * th;
+    return [r * Math.cos(th), -100 + r * 0.85 * Math.sin(th)];
+  });
+  const rose = [
+    [bez([0,0],[-5,-20],[5,-45],[0,-68]), 'stem'],
+    [[[0,-14],[-6,-19]], 'stem'], [[[0,-42],[6,-47]], 'stem'],
+    [roseLeaf, 'leaf'], [mirror(roseLeaf, -12), 'leaf'],
+    [bez([0,-68],[-8,-62],[-14,-62],[-18,-66], 10), 'leaf'],
+    [bez([0,-68],[8,-62],[14,-62],[18,-66], 10), 'leaf'],
+    [bez([-30,-104],[-36,-82],[-16,-68],[0,-68]), 'petal'],
+    [bez([30,-104],[36,-82],[16,-68],[0,-68]), 'petal'],
+    [bez([-30,-104],[-24,-124],[24,-124],[30,-104]), 'petal'],
+    [bez([-22,-98],[-12,-112],[12,-112],[22,-98]), 'accent'],
+    [spiral, 'accent']
+  ];
+
+  const daisy = [
+    [bez([0,0],[4,-35],[-4,-70],[0,-98]), 'stem'],
+    [leafAt(0,-8,-1,.9), 'leaf'], [leafAt(0,-26,1,.8), 'leaf'],
+    ...ring(13, 0, -104, 9, pointed(26, 5.2)).map(p => [p, 'petal']),
+    [disc(0, -104, 3.1, 14), 'core', 1]
+  ];
+
+  const sunflower = [
+    [bez([0,0],[5,-30],[-5,-60],[0,-96]), 'stem'],
+    [bez([5,0],[10,-30],[0,-60],[5,-96]), 'stem'],
+    [leafAt(0,-12,-1,1.15), 'leaf'], [leafAt(5,-36,1,1.05), 'leaf'],
+    ...ring(14, 0, -108, 22, pointed(30, 7.5)).map(p => [p, 'petal']),
+    ...ring(14, 0, -108, 22, pointed(25, 6), -90 + 360 / 28).map(p => [p, 'accent']),
+    [disc(0, -108, 3.9, 38), 'core', 1]
+  ];
+
+  const pad = Array.from({ length: 61 }, (_, i) => {
+    const t = i / 60 * Math.PI * 2;
+    return [66 * Math.cos(t), -4 + 11 * Math.sin(t)];
+  });
+  const lotusSpec = [[-162,44,9],[-18,44,9],[-138,56,10],[-42,56,10],[-114,64,11],[-66,64,11],[-90,72,11]];
+  const lotus = [
+    [pad, 'leaf'],
+    ...lotusSpec.map(([d, L, w], i) => [place(pointed(L, w), 0, -14, rad(d)), i < 4 ? 'petal' : 'accent'])
+  ];
+
+  const sakura = [
+    ...ring(5, 0, 0, 4, rounded(34, 15)).map(p => [p, 'petal']),
+    ...Array.from({ length: 9 }, (_, i) => {
+      const a = rad(i * 40 + 10);
+      return [[[0,0],[16 * Math.cos(a), 16 * Math.sin(a)]], 'accent'];
+    }),
+    [disc(0, 0, 2.6, 7), 'core', 1]
+  ];
+
+  const lavender = [
+    [bez([0,0],[-3,-40],[3,-80],[0,-125]), 'stem'],
+    [leafAt(0,-8,-1,.75), 'leaf'], [leafAt(0,-14,1,.7), 'leaf'],
+    ...Array.from({ length: 9 }, (_, i) => {
+      const y = -64 - i * 8, sp = 8 - i * .6;
+      return [[[-sp,y+3],[sp,y+3],[-sp*.45,y-1],[sp*.45,y-1]], i % 2 ? 'accent' : 'petal', 1];
+    }),
+    [[[0,-134],[0,-128]], 'petal', 1]
+  ];
+
+  const bell = (x, y, sc) => {
+    const f = pts => pts.map(([a, b]) => [x + a * sc, y + b * sc]);
+    return [
+      [f(bez([0,0],[-4,14],[-16,20],[-20,34],14)), 'petal'],
+      [f(bez([0,0],[4,14],[16,20],[20,34],14)), 'petal'],
+      [f([[-20,34],[-10,39],[0,34],[10,39],[20,34]]), 'accent']
+    ];
+  };
+  const bellStem = bez([0,0],[0,-60],[10,-112],[40,-118], 100);
+  const bluebell = [
+    [bellStem, 'stem'],
+    [leafAt(0,-10,-1,.9), 'leaf'], [leafAt(0,-22,1,.8), 'leaf'],
+    ...[[44,-1,.75],[70,1,.9],[100,-1,1.05]].flatMap(([i, dir, sc]) => {
+      const [px, py] = bellStem[i], ex = px + dir * 12, ey = py + 5;
+      return [[[[px, py], [ex, ey]], 'stem'], ...bell(ex, ey, sc)];
+    })
+  ];
+
+  const dandelion = [
+    [bez([0,0],[4,-35],[-4,-70],[0,-100]), 'stem'],
+    [leafAt(0,-6,-1,.9), 'leaf'], [leafAt(0,-10,1,.9), 'leaf'],
+    ...Array.from({ length: 18 }, (_, i) => {
+      const a = rad(i * 20 + 5);
+      return [[[0,-106],[Math.cos(a) * 28, -106 + Math.sin(a) * 28]], 'petal'];
+    }),
+    [disc(0, -106, 2.4, 8), 'core', 1]
+  ];
+
+  // hue < 0 means white. `mid` = height of the flower's visual centre, so it sits on the pointer.
+  const TYPES = {
+    tulip:     { shape: tulip,     mid: 65, hues: [350, 330, 45, 28, 285] },
+    rose:      { shape: rose,      mid: 65, hues: [355, 340, 0, 318] },
+    daisy:     { shape: daisy,     mid: 65, hues: [-1, -1, 340, 205], core: 'hsl(48 95% 58%)' },
+    sunflower: { shape: sunflower, mid: 80, hues: [45, 40, 50], core: 'hsl(28 70% 42%)' },
+    lotus:     { shape: lotus,     mid: 45, hues: [325, 335, -1] },
+    sakura:    { shape: sakura,    mid: 0,  hues: [340, 350, 325], core: 'hsl(50 95% 68%)' },
+    lavender:  { shape: lavender,  mid: 65, hues: [265, 275, 285] },
+    bluebell:  { shape: bluebell,  mid: 62, hues: [225, 240, 265] },
+    dandelion: { shape: dandelion, mid: 65, hues: [-1], core: 'hsl(50 95% 62%)' }
+  };
+
+  const STEP = 6.4;
+  for (const t of Object.values(TYPES)) {
+    t.pts = t.shape.flatMap(([path, kind, raw]) =>
+      (raw ? path : sample(path, STEP)).map(([x, y]) => ({ x, y, kind })));
+  }
+  const NAMES = Object.keys(TYPES);
+
+  const rand = (a, b) => a + Math.random() * (b - a);
+  const digit = () => String(Math.floor(Math.random() * 10));
+
+  function bloom(x, y) {
+    let name;
+    do { name = NAMES[Math.floor(Math.random() * NAMES.length)]; } while (name === lastType);
+    lastType = name;
+    const T = TYPES[name];
+    const base = Math.max(0.75, Math.min(1.2, Math.min(W, H) / 700));
+    const s = base * rand(0.9, 1.2);
+    const h = T.hues[Math.floor(Math.random() * T.hues.length)];
+    const g = rand(125, 145);
+    flowers.push({
+      pts: T.pts.map(p => ({ ...p, ch: digit() })),
+      x, y: y + T.mid * s,
+      s, age: 0, life: rand(3.2, 4.2), phase: rand(0, 6.28),
+      col: {
+        stem:   `hsl(${g} 70% 52%)`,
+        leaf:   `hsl(${g + 8} 65% 44%)`,
+        petal:  h < 0 ? 'hsl(0 0% 88%)'  : `hsl(${h} 88% 62%)`,
+        accent: h < 0 ? 'hsl(0 0% 100%)' : `hsl(${h + 12} 92% 76%)`,
+        core:   T.core || `hsl(${h} 90% 70%)`
+      }
+    });
+    if (flowers.length > 20) flowers.shift();
+  }
+
+  function onMove(e) {
+    hint.classList.add('gone');
+    if (!last) { last = { x: e.clientX, y: e.clientY }; return; }
+    if (Math.hypot(e.clientX - last.x, e.clientY - last.y) > 70) {
+      bloom(e.clientX, e.clientY);
+      last = { x: e.clientX, y: e.clientY };
+    }
+  }
+  addEventListener('pointermove', onMove);
+  addEventListener('pointerleave', () => last = null);
+  addEventListener('pointerdown', e => bloom(e.clientX, e.clientY));
+
+  let prev = performance.now();
+  function frame(now) {
+    const dt = Math.min((now - prev) / 1000, 0.05);
+    prev = now;
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    flowers = flowers.filter(f => f.age < f.life);
+    for (const f of flowers) {
+      f.age += dt;
+      const t = f.age / f.life;
+      const grow = Math.min(1, t / 0.4);
+      const ease = 1 - Math.pow(1 - grow, 2);
+      const fade = t > 0.7 ? 1 - (t - 0.7) / 0.3 : 1;
+      const shown = Math.floor(f.pts.length * ease);
+      const sway = reduceMotion ? 0 : Math.sin(now / 700 + f.phase) * 0.03;
+
+      ctx.globalAlpha = Math.max(0, fade);
+      ctx.font = `600 ${9.5 * f.s}px "Courier New", monospace`;
+      let cur = '';
+      for (let i = 0; i < shown; i++) {
+        const p = f.pts[i];
+        if (p.kind !== cur) { cur = p.kind; ctx.fillStyle = f.col[cur]; }
+        ctx.fillText(p.ch, f.x + (p.x - p.y * sway) * f.s, f.y + p.y * f.s);
+      }
+    }
+    ctx.globalAlpha = 1;
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
